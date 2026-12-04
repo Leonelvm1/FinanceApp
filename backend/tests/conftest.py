@@ -61,6 +61,14 @@ def setup_test_database():
     Base.metadata.drop_all(bind=test_engine)
 
 
+@pytest.fixture(scope="function", autouse=True)
+def reset_rate_limiter():
+    """Keep the in-memory auth limiter from leaking between tests."""
+    from app.api.routes import endpoints
+    endpoints._auth_attempts.clear()
+    yield
+
+
 @pytest.fixture(scope="function")
 def client():
     """Provide TestClient with test database dependency override."""

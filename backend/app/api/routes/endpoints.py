@@ -18,9 +18,11 @@ from fastapi import APIRouter, Depends, HTTPException, status, Response, Cookie,
 from fastapi.security import OAuth2PasswordRequestForm
 from sqlalchemy.orm import Session
 from datetime import timedelta, datetime, date, timezone
+from collections import defaultdict, deque
 from jose import JWTError, jwt
 from typing import List, Optional
 import os
+import time
 from dotenv import load_dotenv
 
 from app.dataBase.configuration import SessionLocal
@@ -36,12 +38,33 @@ from app.utils.security import hash_password, verify_password
 load_dotenv()
 
 # ----- Config from environment with sensible dev defaults -----
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-key")
+DEFAULT_DEV_SECRET = "dev-secret-key"
+SECRET_KEY = os.getenv("SECRET_KEY", DEFAULT_DEV_SECRET)
 ALGORITHM = os.getenv("ALGORITHM", "HS256")
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30"))
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "False").lower() in ("1", "true", "yes")
+AUTH_RATE_LIMIT = int(os.getenv("AUTH_RATE_LIMIT", "10"))
+AUTH_RATE_WINDOW_SECONDS = int(os.getenv("AUTH_RATE_WINDOW_SECONDS", "60"))
+
+# COOKIE_SECURE=true marks a production deployment; never sign tokens with the public dev key there.
+if COOKIE_SECURE and SECRET_KEY == DEFAULT_DEV_SECRET:
+    raise RuntimeError("SECRET_KEY must be set to a private value when COOKIE_SECURE is enabled")
 
 routes = APIRouter()
+
+# In-memory per-process limiter; enough for a single instance.
+_auth_attempts: dict[str, deque] = defaultdict(deque)
+
+def auth_rate_limit(request: Request):
+    """Dependency: reject with 429 when a client exceeds AUTH_RATE_LIMIT calls per window."""
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    attempts = _auth_attempts[client_ip]
+    while attempts and now - attempts[0] > AUTH_RATE_WINDOW_SECONDS:
+        attempts.popleft()
+    if len(attempts) >= AUTH_RATE_LIMIT:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many attempts, try again later")
+    attempts.append(now)
 
 # Dependency: DB session
 def get_db():
@@ -54,7 +77,7 @@ def get_db():
 # Utility: create a JWT token (subject 'sub' will be the user's full_name)
 def create_access_token(data: dict, expires_delta: timedelta | None = None):
     to_encode = data.copy()
-    expire = datetime.utcnow() + (expires_delta or timedelta(minutes=15))
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(minutes=15))
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
 
@@ -128,6 +151,40 @@ def category_to_response(cat: Category):
         "is_global": bool(cat.is_global),
     }
 
+def get_usable_category(db: Session, category_id: int, user: User) -> Category:
+    """Return a category the user owns or a global one; 400 otherwise."""
+    cat = db.query(Category).filter(
+        Category.id == category_id,
+        (Category.user_id == user.id) | (Category.is_global == True),
+    ).first()
+    if not cat:
+        raise HTTPException(status_code=400, detail="Category not found")
+    return cat
+
+def parse_date_param(value: Optional[str], field: str) -> Optional[date]:
+    """Parse an ISO date/datetime query param; 422 on malformed input."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).date()
+    except ValueError:
+        raise HTTPException(status_code=422, detail=f"Invalid {field}; use ISO format YYYY-MM-DD")
+
+def apply_date_range(query, column, start_date: Optional[str], end_date: Optional[str]):
+    """Filter by inclusive [start_date, end_date] on a DateTime column."""
+    sd = parse_date_param(start_date, "start_date")
+    ed = parse_date_param(end_date, "end_date")
+    if sd:
+        query = query.filter(column >= _to_utc_dt(sd))
+    if ed:
+        query = query.filter(column < _to_utc_dt(ed + timedelta(days=1)))
+    return query
+
+def cookie_flags(request: Request) -> dict:
+    """Secure/SameSite flags; Secure is dropped on plain-HTTP requests so local dev works."""
+    secure = COOKIE_SECURE and request.url.scheme.lower() == "https"
+    return {"secure": secure, "samesite": "none" if secure else "lax"}
+
 # Clone default (global) categories for a newly created user
 def clone_default_categories_for_user(db: Session, user_id: int):
     """
@@ -150,7 +207,7 @@ def clone_default_categories_for_user(db: Session, user_id: int):
 # ------------------------
 # Auth Endpoints
 # ------------------------
-@routes.post("/signup", response_model=UserDTOResponse)
+@routes.post("/signup", response_model=UserDTOResponse, dependencies=[Depends(auth_rate_limit)])
 def signup(user: UserDTOPetition, db: Session = Depends(get_db)):
     """
     Create a new user.
@@ -182,7 +239,7 @@ def signup(user: UserDTOPetition, db: Session = Depends(get_db)):
     # Return full user info (includes aggregates and relations)
     return read_users_me(current_user=db_user, db=db)
 
-@routes.post("/login", response_model=TokenDTO)
+@routes.post("/login", response_model=TokenDTO, dependencies=[Depends(auth_rate_limit)])
 def login(request: Request, response: Response, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
     """
     Login endpoint.
@@ -208,38 +265,25 @@ def login(request: Request, response: Response, form_data: OAuth2PasswordRequest
         expires_delta=timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     )
 
-    # Determine effective cookie security for dev vs production.
-    # If COOKIE_SECURE is True but the incoming request is HTTP (common in local dev),
-    # avoid setting Secure flag so browsers accept the cookie on localhost.
-    is_request_https = False
-    # Try common headers / request.url.scheme
-    try:
-        scheme = request.url.scheme
-        if scheme and scheme.lower() == 'https':
-            is_request_https = True
-    except Exception:
-        is_request_https = False
-
-    effective_secure = COOKIE_SECURE and is_request_https
-    cookie_samesite = 'none' if effective_secure else 'lax'
+    flags = cookie_flags(request)
 
     response.set_cookie(
         key="access_token",
         value=access_token,
         httponly=True,
-        secure=effective_secure,
-        samesite=cookie_samesite,
         max_age=ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-        path='/'
+        path='/',
+        **flags,
     )
 
     # Return token for backward compatibility
     return {"access_token": access_token, "token_type": "bearer"}
 
 @routes.post("/logout")
-def logout(response: Response):
+def logout(request: Request, response: Response):
     """Logout endpoint: delete cookie and return success message."""
-    response.delete_cookie("access_token")
+    # Attributes must match set_cookie, otherwise browsers keep SameSite=None cookies.
+    response.delete_cookie("access_token", path='/', httponly=True, **cookie_flags(request))
     return {"message": "logged out"}
 
 @routes.get("/users/me", response_model=UserDTOResponse)
@@ -278,11 +322,9 @@ def read_users_me(current_user: User = Depends(get_current_user), db: Session = 
 def create_expense(expense: ExpenseDTOPetition, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """
     Create an expense for the current user.
-    Validates that the category exists (server-side).
+    The category must be global or owned by the user.
     """
-    cat = db.query(Category).filter(Category.id == expense.category_id).first()
-    if not cat:
-        raise HTTPException(status_code=400, detail="Category not found")
+    get_usable_category(db, expense.category_id, current_user)
     db_expense = Expense(
         description=expense.description,
         amount=expense.amount,
@@ -304,35 +346,12 @@ def get_expenses(
 ):
     """Return authenticated user's expenses.
 
-    Optional query params: `start_date` and `end_date` (ISO date strings, e.g. 2023-01-01).
-    The server will parse and apply inclusive date range filtering. Dates are treated as local date values
-    for comparisons against the stored `Date` column. For future migration to timezone-aware datetimes,
-    this function centralizes parsing and normalization.
+    Optional query params: `start_date` and `end_date` (ISO dates, e.g. 2023-01-01), applied inclusively.
+    Malformed values return 422.
     """
     query = db.query(Expense).filter(Expense.user_id == current_user.id)
-
-    def _parse_to_date(s: Optional[str]):
-        if not s:
-            return None
-        try:
-            # Accept either YYYY-MM-DD or full ISO datetime; convert to date
-            from datetime import datetime
-            if "T" in s:
-                return datetime.fromisoformat(s).date()
-            return datetime.fromisoformat(s).date() if "-" in s else None
-        except Exception:
-            return None
-
-    sd = _parse_to_date(start_date)
-    ed = _parse_to_date(end_date)
-
-    if sd:
-        query = query.filter(Expense.date >= sd)
-    if ed:
-        query = query.filter(Expense.date <= ed)
-
-    results = query.all()
-    return [expense_to_response(r) for r in results]
+    query = apply_date_range(query, Expense.date, start_date, end_date)
+    return [expense_to_response(r) for r in query.all()]
 
 @routes.put("/expenses/{expense_id}", response_model=ExpenseDTOResponse)
 def update_expense(expense_id: int, expense: ExpenseDTOPetition, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -340,13 +359,11 @@ def update_expense(expense_id: int, expense: ExpenseDTOPetition, current_user: U
     db_expense = db.query(Expense).filter(Expense.id == expense_id, Expense.user_id == current_user.id).first()
     if not db_expense:
         raise HTTPException(status_code=404, detail="Expense not found")
-    cat = db.query(Category).filter(Category.id == expense.category_id).first()
-    if not cat:
-        raise HTTPException(status_code=400, detail="Category not found")
+    get_usable_category(db, expense.category_id, current_user)
 
     db_expense.description = expense.description
     db_expense.amount = expense.amount
-    db_expense.date = expense.date
+    db_expense.date = _to_utc_dt(expense.date)
     db_expense.category_id = expense.category_id
     db.commit()
     db.refresh(db_expense)
@@ -367,9 +384,7 @@ def delete_expense(expense_id: int, current_user: User = Depends(get_current_use
 # ------------------------
 @routes.post("/incomes", response_model=IncomeDTOResponse)
 def create_income(income: IncomeDTOPetition, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    cat = db.query(Category).filter(Category.id == income.category_id).first()
-    if not cat:
-        raise HTTPException(status_code=400, detail="Category not found")
+    get_usable_category(db, income.category_id, current_user)
     db_income = Income(
         description=income.description,
         amount=income.amount,
@@ -393,41 +408,19 @@ def get_incomes(
     See `get_expenses` for parsing rules.
     """
     query = db.query(Income).filter(Income.user_id == current_user.id)
-
-    def _parse_to_date(s: Optional[str]):
-        if not s:
-            return None
-        try:
-            from datetime import datetime
-            if "T" in s:
-                return datetime.fromisoformat(s).date()
-            return datetime.fromisoformat(s).date() if "-" in s else None
-        except Exception:
-            return None
-
-    sd = _parse_to_date(start_date)
-    ed = _parse_to_date(end_date)
-
-    if sd:
-        query = query.filter(Income.date >= sd)
-    if ed:
-        query = query.filter(Income.date <= ed)
-
-    results = query.all()
-    return [income_to_response(r) for r in results]
+    query = apply_date_range(query, Income.date, start_date, end_date)
+    return [income_to_response(r) for r in query.all()]
 
 @routes.put("/incomes/{income_id}", response_model=IncomeDTOResponse)
 def update_income(income_id: int, income: IncomeDTOPetition, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     db_income = db.query(Income).filter(Income.id == income_id, Income.user_id == current_user.id).first()
     if not db_income:
         raise HTTPException(status_code=404, detail="Income not found")
-    cat = db.query(Category).filter(Category.id == income.category_id).first()
-    if not cat:
-        raise HTTPException(status_code=400, detail="Category not found")
+    get_usable_category(db, income.category_id, current_user)
 
     db_income.description = income.description
     db_income.amount = income.amount
-    db_income.date = income.date
+    db_income.date = _to_utc_dt(income.date)
     db_income.category_id = income.category_id
     db.commit()
     db.refresh(db_income)
@@ -448,7 +441,7 @@ def delete_income(income_id: int, current_user: User = Depends(get_current_user)
 @routes.post("/categories", response_model=CategoryDTOResponse)
 def create_category(category: CategoryDTOPetition, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Create a user category (is_global=False)."""
-    db_category = Category(**category.dict(), user_id=current_user.id, is_global=False)
+    db_category = Category(**category.model_dump(), user_id=current_user.id, is_global=False)
     db.add(db_category)
     db.commit()
     db.refresh(db_category)
@@ -495,6 +488,12 @@ def delete_category(category_id: int, current_user: User = Depends(get_current_u
     db_category = db.query(Category).filter(Category.id == category_id, Category.user_id == current_user.id).first()
     if not db_category:
         raise HTTPException(status_code=404, detail="Category not found")
+    in_use = (
+        db.query(Expense).filter(Expense.category_id == category_id).first()
+        or db.query(Income).filter(Income.category_id == category_id).first()
+    )
+    if in_use:
+        raise HTTPException(status_code=409, detail="Category is in use by existing transactions")
     db.delete(db_category)
     db.commit()
     return {"detail": "Category deleted"}
