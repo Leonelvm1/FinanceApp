@@ -59,6 +59,9 @@ def auth_rate_limit(request: Request):
     """Dependency: reject with 429 when a client exceeds AUTH_RATE_LIMIT calls per window."""
     client_ip = request.client.host if request.client else "unknown"
     now = time.monotonic()
+    # Drop idle IPs so the dict does not grow without bound.
+    for ip in [ip for ip, q in _auth_attempts.items() if not q or now - q[-1] > AUTH_RATE_WINDOW_SECONDS]:
+        del _auth_attempts[ip]
     attempts = _auth_attempts[client_ip]
     while attempts and now - attempts[0] > AUTH_RATE_WINDOW_SECONDS:
         attempts.popleft()
