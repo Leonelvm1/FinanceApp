@@ -21,7 +21,9 @@ from datetime import timedelta, datetime, date, timezone
 from collections import defaultdict, deque
 from jose import JWTError, jwt
 from typing import List, Optional
+import math
 import os
+import threading
 import time
 from dotenv import load_dotenv
 
@@ -45,29 +47,57 @@ ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "30")
 COOKIE_SECURE = os.getenv("COOKIE_SECURE", "False").lower() in ("1", "true", "yes")
 AUTH_RATE_LIMIT = int(os.getenv("AUTH_RATE_LIMIT", "10"))
 AUTH_RATE_WINDOW_SECONDS = int(os.getenv("AUTH_RATE_WINDOW_SECONDS", "60"))
+# Number of trusted reverse proxies appending to X-Forwarded-For (Render = 1). 0 ignores the header.
+AUTH_TRUSTED_PROXY_HOPS = int(os.getenv("AUTH_TRUSTED_PROXY_HOPS", "1"))
+AUTH_PURGE_THRESHOLD = 1000
 
-# COOKIE_SECURE=true marks a production deployment; never sign tokens with the public dev key there.
-if COOKIE_SECURE and SECRET_KEY == DEFAULT_DEV_SECRET:
-    raise RuntimeError("SECRET_KEY must be set to a private value when COOKIE_SECURE is enabled")
+def validate_secret_key(secret: str, cookie_secure: bool) -> None:
+    """COOKIE_SECURE=true marks production; refuse an empty or public dev key there."""
+    if cookie_secure and (not secret.strip() or secret == DEFAULT_DEV_SECRET):
+        raise RuntimeError("SECRET_KEY must be set to a private value when COOKIE_SECURE is enabled")
+
+validate_secret_key(SECRET_KEY, COOKIE_SECURE)
 
 routes = APIRouter()
 
-# In-memory per-process limiter; enough for a single instance.
-_auth_attempts: dict[str, deque] = defaultdict(deque)
+# In-memory per-process limiter, keyed by (path, client ip); enough for a single instance.
+_auth_attempts: dict[tuple[str, str], deque] = defaultdict(deque)
+_auth_lock = threading.Lock()
+
+def get_client_ip(request: Request) -> str:
+    """Client IP as seen by the last trusted proxy.
+
+    The leftmost X-Forwarded-For entry is client-controlled, so count from the right.
+    """
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded and AUTH_TRUSTED_PROXY_HOPS > 0:
+        hops = [h.strip() for h in forwarded.split(",") if h.strip()]
+        if hops:
+            return hops[-min(AUTH_TRUSTED_PROXY_HOPS, len(hops))]
+    return request.client.host if request.client else "unknown"
 
 def auth_rate_limit(request: Request):
-    """Dependency: reject with 429 when a client exceeds AUTH_RATE_LIMIT calls per window."""
-    client_ip = request.client.host if request.client else "unknown"
+    """Dependency: reject with 429 + Retry-After when a client exceeds AUTH_RATE_LIMIT calls per window.
+
+    Sync dependencies run in a threadpool, so shared state is guarded by a lock.
+    """
+    key = (request.url.path, get_client_ip(request))
     now = time.monotonic()
-    # Drop idle IPs so the dict does not grow without bound.
-    for ip in [ip for ip, q in _auth_attempts.items() if not q or now - q[-1] > AUTH_RATE_WINDOW_SECONDS]:
-        del _auth_attempts[ip]
-    attempts = _auth_attempts[client_ip]
-    while attempts and now - attempts[0] > AUTH_RATE_WINDOW_SECONDS:
-        attempts.popleft()
-    if len(attempts) >= AUTH_RATE_LIMIT:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Too many attempts, try again later")
-    attempts.append(now)
+    with _auth_lock:
+        if len(_auth_attempts) > AUTH_PURGE_THRESHOLD:
+            for k in [k for k, q in _auth_attempts.items() if not q or now - q[-1] > AUTH_RATE_WINDOW_SECONDS]:
+                del _auth_attempts[k]
+        attempts = _auth_attempts[key]
+        while attempts and now - attempts[0] > AUTH_RATE_WINDOW_SECONDS:
+            attempts.popleft()
+        if len(attempts) >= AUTH_RATE_LIMIT:
+            retry_after = max(1, math.ceil(AUTH_RATE_WINDOW_SECONDS - (now - attempts[0])))
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many attempts, try again later",
+                headers={"Retry-After": str(retry_after)},
+            )
+        attempts.append(now)
 
 # Dependency: DB session
 def get_db():

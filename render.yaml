@@ -22,6 +22,8 @@ services:
         value: "60"
       - key: COOKIE_SECURE
         value: "true"
+      - key: AUTH_TRUSTED_PROXY_HOPS
+        value: "1"
 
   # Frontend Service (Vite/React on Vercel - configured in vercel.json)
   # Note: Frontend is deployed to Vercel, not Render
